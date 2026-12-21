@@ -24,6 +24,7 @@ function createChromeFake() {
     tabs: new Map(), // id -> { id, windowId, groupId }
     groups: new Map(), // id -> { id, windowId, title }
     attached: new Set(), // tabIds currently attached via chrome.debugger
+    tabOps: [], // ordered { op: "ungroup" | "remove", ids }
     storage: {}
   };
 
@@ -64,6 +65,7 @@ function createChromeFake() {
       },
       async remove(tabIds) {
         const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
+        state.tabOps.push({ op: "remove", ids: [...ids] });
         for (const id of ids) {
           state.tabs.delete(id);
           // Chrome auto-detaches the debugger when a tab closes.
@@ -87,6 +89,7 @@ function createChromeFake() {
       },
       async ungroup(tabIds) {
         const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
+        state.tabOps.push({ op: "ungroup", ids: [...ids] });
         for (const id of ids) {
           const t = state.tabs.get(id);
           if (t) t.groupId = -1;
@@ -224,6 +227,14 @@ async function run() {
     assert.ok(state.tabs.has(handoffTab), "handoff tab must stay open");
     assert.equal(state.tabs.get(handoffTab).groupId, groupId, "handoff tab must stay in its task group");
     assert.equal(state.tabs.has(agentTab), false, "unkept agent tab must be closed");
+    assert.deepEqual(
+      state.tabOps,
+      [
+        { op: "ungroup", ids: [agentTab] },
+        { op: "remove", ids: [agentTab] }
+      ],
+      "unkept agent tab must be ungrouped before removal without ungrouping handoff tab"
+    );
     assert.ok(backend.store.state.sessions["sess-handoff"], "session persists while a handoff tab is kept");
     console.log("test 1 ok: handoff tab detached but kept open and grouped");
   }
@@ -255,8 +266,92 @@ async function run() {
     assert.equal(state.attached.size, 0, "no tabs should remain attached after finalize");
     assert.equal(state.tabs.has(agentTab), false, "agent tab must be closed");
     assert.equal(state.groups.has(groupId), false, "empty task group must be gone");
+    assert.deepEqual(
+      state.tabOps,
+      [
+        { op: "ungroup", ids: [agentTab] },
+        { op: "remove", ids: [agentTab] }
+      ],
+      "agent tab must be ungrouped before removal so Chrome drops the auto-saved group"
+    );
     assert.equal(backend.store.state.sessions["sess-close"], undefined, "session must be removed when nothing is kept");
-    console.log("test 2 ok: keep=[] closes tab, detaches, ends session");
+    console.log("test 2 ok: keep=[] ungroups before closing tab, detaches, ends session");
+  }
+
+  // === Test 3: keep=[] with multiple agent tabs ungroups all before removing ===
+  {
+    const { chrome, state, helpers } = createChromeFake();
+    const { BrowserBackend } = await loadBackground(bgSource, chrome);
+    const backend = new BrowserBackend();
+    await backend.store.ready;
+
+    const groupId = helpers.createGroup({ windowId: 1, title: "Docs Scan - OBU" });
+    const tab1 = helpers.createTab({ windowId: 1, groupId });
+    const tab2 = helpers.createTab({ windowId: 1, groupId });
+
+    await seedSession(backend, chrome, {
+      sessionId: "sess-multi",
+      groupId,
+      tabOrigins: { [tab1]: "agent", [tab2]: "agent" },
+      activeTabId: tab1,
+      attached: [tab1, tab2]
+    });
+
+    await backend.finalizeTabs({
+      session_id: "sess-multi",
+      turn_id: "turn-1",
+      keep: []
+    });
+
+    assert.deepEqual(
+      state.tabOps,
+      [
+        { op: "ungroup", ids: [tab1, tab2] },
+        { op: "remove", ids: [tab1, tab2] }
+      ],
+      "all agent tabs must be ungrouped before batch removal"
+    );
+    assert.equal(state.tabs.size, 0, "all agent tabs must be closed");
+    assert.equal(state.groups.has(groupId), false, "empty task group must be gone");
+    assert.equal(backend.store.state.sessions["sess-multi"], undefined, "session must be removed");
+    console.log("test 3 ok: keep=[] ungroups multiple agent tabs before removing");
+  }
+
+  // === Test 4: ungroup failure must not block closing agent tabs ===
+  {
+    const { chrome, state, helpers } = createChromeFake();
+    chrome.tabs.ungroup = async () => {
+      throw new Error("Saved groups are not editable");
+    };
+    const { BrowserBackend } = await loadBackground(bgSource, chrome);
+    const backend = new BrowserBackend();
+    await backend.store.ready;
+
+    const groupId = helpers.createGroup({ windowId: 1, title: "Fallback - OBU" });
+    const agentTab = helpers.createTab({ windowId: 1, groupId });
+
+    await seedSession(backend, chrome, {
+      sessionId: "sess-ungroup-err",
+      groupId,
+      tabOrigins: { [agentTab]: "agent" },
+      activeTabId: agentTab,
+      attached: [agentTab]
+    });
+
+    await backend.finalizeTabs({
+      session_id: "sess-ungroup-err",
+      turn_id: "turn-1",
+      keep: []
+    });
+
+    assert.deepEqual(
+      state.tabOps,
+      [{ op: "remove", ids: [agentTab] }],
+      "agent tab must still be removed even if ungroup fails"
+    );
+    assert.equal(state.tabs.has(agentTab), false, "agent tab must be closed");
+    assert.equal(backend.store.state.sessions["sess-ungroup-err"], undefined, "session must be removed");
+    console.log("test 4 ok: ungroup error does not block tab removal");
   }
 
   console.log("\nAll finalizeTabs detach tests passed.");

@@ -507,7 +507,14 @@ class BrowserBackend {
       ...handoffTabs
     ]);
     if (agentTabsToClose.length > 0) {
-      await chrome.tabs.remove(agentTabsToClose.length === 1 ? agentTabsToClose[0] : agentTabsToClose);
+      const target = agentTabsToClose.length === 1 ? agentTabsToClose[0] : agentTabsToClose;
+      // Ungroup before closing so Chrome deletes the auto-saved group instead of keeping it closed.
+      if (chrome.tabs.ungroup) {
+        try {
+          await chrome.tabs.ungroup(target);
+        } catch {}
+      }
+      await chrome.tabs.remove(target);
     }
     if (userTabsToRelease.length > 0 && chrome.tabs.ungroup) {
       await chrome.tabs.ungroup(userTabsToRelease.length === 1 ? userTabsToRelease[0] : userTabsToRelease);

@@ -451,7 +451,8 @@ class BrowserBackend {
     if (!Array.isArray(params.keep)) {
       throw new Error("finalizeTabs requires keep array");
     }
-    const tabs = await this.getSessionTabs(session.sessionId);
+    const sessionState = await this.store.getSession(session.sessionId);
+    const tabs = await this.getFinalizeTabs(sessionState);
     const knownTabIds = new Set(tabs.filter(hasTabId).map((tab) => tab.id));
     const keep = new Map();
     for (const entry of params.keep) {
@@ -471,7 +472,6 @@ class BrowserBackend {
       }
       keep.set(tabId, status);
     }
-    const sessionState = await this.store.getSession(session.sessionId);
     const agentTabsToClose = [];
     const userTabsToRelease = [];
     const deliverableTabs = [];
@@ -506,18 +506,20 @@ class BrowserBackend {
       ...deliverableTabs,
       ...handoffTabs
     ]);
-    if (agentTabsToClose.length > 0) {
-      const target = agentTabsToClose.length === 1 ? agentTabsToClose[0] : agentTabsToClose;
-      // Ungroup before closing so Chrome deletes the auto-saved group instead of keeping it closed.
-      if (chrome.tabs.ungroup) {
-        try {
-          await chrome.tabs.ungroup(target);
-        } catch {}
-      }
-      await chrome.tabs.remove(target);
+    const liveAgentTabs = [];
+    for (const tabId of agentTabsToClose) {
+      try {
+        await chrome.tabs.get(tabId);
+        liveAgentTabs.push(tabId);
+      } catch {}
     }
-    if (userTabsToRelease.length > 0 && chrome.tabs.ungroup) {
-      await chrome.tabs.ungroup(userTabsToRelease.length === 1 ? userTabsToRelease[0] : userTabsToRelease);
+    if (liveAgentTabs.length > 0) {
+      // Ungroup before closing so Chrome deletes the auto-saved group instead of keeping it closed.
+      await this.ungroupTabs(liveAgentTabs);
+      await chrome.tabs.remove(liveAgentTabs);
+    }
+    if (userTabsToRelease.length > 0) {
+      await this.ungroupTabs(userTabsToRelease);
     }
     if (deliverableTabs.length > 0) {
       await this.moveToDeliverables(deliverableTabs);
@@ -535,6 +537,108 @@ class BrowserBackend {
     } else {
       this.activeTabsBySession.delete(session.sessionId);
       await this.store.removeSession(session.sessionId);
+    }
+  }
+
+  async getFinalizeTabs(sessionState) {
+    const tabsById = new Map();
+    if (typeof sessionState.chromeGroupId === "number") {
+      try {
+        for (const tab of await chrome.tabs.query({ groupId: sessionState.chromeGroupId })) {
+          if (hasTabId(tab)) {
+            tabsById.set(tab.id, tab);
+          }
+        }
+      } catch {}
+    }
+    for (const rawTabId of Object.keys(sessionState.tabOrigins ?? {})) {
+      const tabId = Number(rawTabId);
+      if (!Number.isInteger(tabId) || tabsById.has(tabId)) {
+        continue;
+      }
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        if (hasTabId(tab)) {
+          tabsById.set(tab.id, tab);
+        }
+      } catch {}
+    }
+    return [...tabsById.values()];
+  }
+
+  async ungroupTabs(tabIds) {
+    if (!chrome.tabs.ungroup || tabIds.length === 0) {
+      return;
+    }
+    let remaining = [...tabIds];
+    for (let attempt = 0; attempt < 2 && remaining.length > 0; attempt += 1) {
+      try {
+        await chrome.tabs.ungroup(remaining);
+      } catch {
+        if (attempt === 1) {
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        continue;
+      }
+      const grouped = [];
+      for (const tabId of remaining) {
+        try {
+          const tab = await chrome.tabs.get(tabId);
+          if (typeof tab?.groupId === "number" && tab.groupId !== -1) {
+            grouped.push(tabId);
+          }
+        } catch {}
+      }
+      remaining = grouped;
+      if (remaining.length > 0 && attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+  }
+
+  async handleTabRemoved(tabId) {
+    this.attachedTabs.delete(tabId);
+    this.cursorByTabId.delete(tabId);
+    for (const [chooserId, chooser] of this.fileChoosersById) {
+      if (chooser.tabId === tabId) {
+        this.fileChoosersById.delete(chooserId);
+      }
+    }
+    await this.store.ready;
+    let changed = false;
+    for (const sessionId of Object.keys(this.store.state.sessions)) {
+      const session = this.store.state.sessions[sessionId];
+      if (!session || typeof session !== "object") {
+        continue;
+      }
+      let touched = false;
+      if (session.tabOrigins && Object.hasOwn(session.tabOrigins, String(tabId))) {
+        delete session.tabOrigins[String(tabId)];
+        touched = true;
+        changed = true;
+      }
+      if (session.activeTabId === tabId) {
+        session.activeTabId = null;
+        this.activeTabsBySession.delete(sessionId);
+        touched = true;
+        changed = true;
+      }
+      if (touched && Object.keys(session.tabOrigins ?? {}).length === 0) {
+        let hasGroupTabs = false;
+        if (typeof session.chromeGroupId === "number") {
+          try {
+            hasGroupTabs = (await chrome.tabs.query({ groupId: session.chromeGroupId })).length > 0;
+          } catch {}
+        }
+        if (!hasGroupTabs) {
+          delete this.store.state.sessions[sessionId];
+          this.activeTabsBySession.delete(sessionId);
+        }
+      }
+    }
+    if (changed) {
+      await this.store.save();
     }
   }
 
@@ -1589,6 +1693,9 @@ chrome.downloads.onCreated.addListener((item) => {
 });
 chrome.downloads.onChanged.addListener((delta) => {
   backend.handleDownloadChanged(delta);
+});
+chrome.tabs.onRemoved?.addListener((tabId) => {
+  void backend.handleTabRemoved(tabId);
 });
 startHeartbeat(peer, backend);
 

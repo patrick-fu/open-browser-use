@@ -139,9 +139,9 @@ function createChromeFake() {
     notifications: { create() {}, onClicked: { addListener() {} } }
   };
 
-  function createTab({ windowId = 1, groupId = -1 } = {}) {
+  function createTab({ windowId = 1, groupId = -1, url = "https://example.com" } = {}) {
     const id = state.nextTabId++;
-    state.tabs.set(id, { id, windowId, groupId });
+    state.tabs.set(id, { id, windowId, groupId, url });
     return id;
   }
   function createGroup({ windowId = 1, title = "Task - OBU" } = {}) {
@@ -352,6 +352,207 @@ async function run() {
     assert.equal(state.tabs.has(agentTab), false, "agent tab must be closed");
     assert.equal(backend.store.state.sessions["sess-ungroup-err"], undefined, "session must be removed");
     console.log("test 4 ok: ungroup error does not block tab removal");
+  }
+
+  // === Test 5: transient ungroup failure retries and still drops the group ===
+  {
+    const { chrome, state, helpers } = createChromeFake();
+    const originalUngroup = chrome.tabs.ungroup;
+    let ungroupCalls = 0;
+    chrome.tabs.ungroup = async (tabIds) => {
+      ungroupCalls += 1;
+      if (ungroupCalls === 1) {
+        throw new Error("Tabs cannot be edited right now");
+      }
+      return await originalUngroup.call(chrome.tabs, tabIds);
+    };
+    const { BrowserBackend } = await loadBackground(bgSource, chrome);
+    const backend = new BrowserBackend();
+    await backend.store.ready;
+
+    const groupId = helpers.createGroup({ windowId: 1, title: "Retry - OBU" });
+    const agentTab = helpers.createTab({ windowId: 1, groupId });
+
+    await seedSession(backend, chrome, {
+      sessionId: "sess-retry",
+      groupId,
+      tabOrigins: { [agentTab]: "agent" },
+      activeTabId: agentTab,
+      attached: [agentTab]
+    });
+
+    await backend.finalizeTabs({
+      session_id: "sess-retry",
+      turn_id: "turn-1",
+      keep: []
+    });
+
+    assert.equal(ungroupCalls, 2, "transient ungroup failure must be retried");
+    assert.deepEqual(
+      state.tabOps,
+      [
+        { op: "ungroup", ids: [agentTab] },
+        { op: "remove", ids: [agentTab] }
+      ],
+      "retry must ungroup before removing"
+    );
+    assert.equal(state.groups.has(groupId), false, "empty group must be gone after retry");
+    assert.equal(backend.store.state.sessions["sess-retry"], undefined, "session must be removed");
+    console.log("test 5 ok: transient ungroup failure is retried before removal");
+  }
+
+  // === Test 6: tab closed outside finalize still lets finalize finish cleanly ===
+  {
+    const { chrome, state, helpers } = createChromeFake();
+    const { BrowserBackend } = await loadBackground(bgSource, chrome);
+    const backend = new BrowserBackend();
+    await backend.store.ready;
+
+    const groupId = helpers.createGroup({ windowId: 1, title: "External close - OBU" });
+    const agentTab = helpers.createTab({ windowId: 1, groupId });
+    state.tabs.delete(agentTab);
+    state.groups.delete(groupId);
+
+    await seedSession(backend, chrome, {
+      sessionId: "sess-external-close",
+      groupId,
+      tabOrigins: { [agentTab]: "agent" },
+      activeTabId: agentTab,
+      attached: []
+    });
+
+    await backend.finalizeTabs({
+      session_id: "sess-external-close",
+      turn_id: "turn-1",
+      keep: []
+    });
+
+    assert.deepEqual(state.tabOps, [], "already-closed tab must not be ungrouped or removed again");
+    assert.equal(backend.store.state.sessions["sess-external-close"], undefined, "stale session must be removed");
+    console.log("test 6 ok: already-closed session tab does not break finalize");
+  }
+
+  // === Test 7: tab still referenced by an orphan group is recovered via tabOrigins ===
+  {
+    const { chrome, state, helpers } = createChromeFake();
+    const { BrowserBackend } = await loadBackground(bgSource, chrome);
+    const backend = new BrowserBackend();
+    await backend.store.ready;
+
+    const agentTab = helpers.createTab({ windowId: 1, groupId: -1 });
+
+    await seedSession(backend, chrome, {
+      sessionId: "sess-orphan",
+      groupId: 999,
+      tabOrigins: { [agentTab]: "agent" },
+      activeTabId: agentTab,
+      attached: [agentTab]
+    });
+
+    await backend.finalizeTabs({
+      session_id: "sess-orphan",
+      turn_id: "turn-1",
+      keep: []
+    });
+
+    assert.equal(state.tabs.has(agentTab), false, "orphan agent tab must still be closed");
+    assert.deepEqual(
+      state.tabOps.filter((item) => item.op === "remove"),
+      [{ op: "remove", ids: [agentTab] }],
+      "orphan agent tab must be removed via tabOrigins fallback"
+    );
+    assert.equal(backend.store.state.sessions["sess-orphan"], undefined, "session must be removed");
+    console.log("test 7 ok: finalize recovers orphan session tabs from tabOrigins");
+  }
+
+  // === Test 8: chrome:// tab in the session group is released instead of left behind ===
+  {
+    const { chrome, state, helpers } = createChromeFake();
+    const { BrowserBackend } = await loadBackground(bgSource, chrome);
+    const backend = new BrowserBackend();
+    await backend.store.ready;
+
+    const groupId = helpers.createGroup({ windowId: 1, title: "Internal tab - OBU" });
+    const internalTab = helpers.createTab({ windowId: 1, groupId, url: "chrome://settings" });
+
+    await seedSession(backend, chrome, {
+      sessionId: "sess-internal",
+      groupId,
+      tabOrigins: {},
+      activeTabId: internalTab,
+      attached: []
+    });
+
+    await backend.finalizeTabs({
+      session_id: "sess-internal",
+      turn_id: "turn-1",
+      keep: []
+    });
+
+    assert.ok(state.tabs.has(internalTab), "chrome:// tab must stay open");
+    assert.equal(state.tabs.get(internalTab).groupId, -1, "chrome:// tab must be ungrouped");
+    assert.deepEqual(
+      state.tabOps,
+      [{ op: "ungroup", ids: [internalTab] }],
+      "chrome:// tab must be released so the group does not remain on screen"
+    );
+    assert.equal(state.groups.has(groupId), false, "empty task group must be gone");
+    assert.equal(backend.store.state.sessions["sess-internal"], undefined, "session must be removed");
+    console.log("test 8 ok: chrome:// tab in session group is ungrouped during finalize");
+  }
+
+  // === Test 9: external tab removal prunes session state ===
+  {
+    const { chrome, helpers } = createChromeFake();
+    const { BrowserBackend } = await loadBackground(bgSource, chrome);
+    const backend = new BrowserBackend();
+    await backend.store.ready;
+
+    const groupId = helpers.createGroup({ windowId: 1, title: "External remove - OBU" });
+    const tab1 = helpers.createTab({ windowId: 1, groupId });
+    const tab2 = helpers.createTab({ windowId: 1, groupId });
+    await seedSession(backend, chrome, {
+      sessionId: "sess-removed",
+      groupId,
+      tabOrigins: { [tab1]: "agent", [tab2]: "agent" },
+      activeTabId: tab1,
+      attached: [tab1]
+    });
+    backend.cursorByTabId.set(tab1, "cursor");
+
+    await backend.handleTabRemoved(tab1);
+
+    const session = backend.store.state.sessions["sess-removed"];
+    assert.deepEqual(session.tabOrigins, { [tab2]: "agent" }, "removed tab must be dropped from tabOrigins");
+    assert.equal(session.activeTabId, null, "removed active tab must clear activeTabId");
+    assert.equal(backend.attachedTabs.has(tab1), false, "removed tab must be dropped from attachedTabs");
+    assert.equal(backend.cursorByTabId.has(tab1), false, "removed tab cursor state must be dropped");
+    console.log("test 9 ok: external tab removal prunes stale session state");
+  }
+
+  // === Test 10: last tab closed externally ends the stale session ===
+  {
+    const { chrome, state, helpers } = createChromeFake();
+    const { BrowserBackend } = await loadBackground(bgSource, chrome);
+    const backend = new BrowserBackend();
+    await backend.store.ready;
+
+    const groupId = helpers.createGroup({ windowId: 1, title: "Last tab - OBU" });
+    const agentTab = helpers.createTab({ windowId: 1, groupId });
+    await seedSession(backend, chrome, {
+      sessionId: "sess-last-removed",
+      groupId,
+      tabOrigins: { [agentTab]: "agent" },
+      activeTabId: agentTab,
+      attached: [agentTab]
+    });
+    state.tabs.delete(agentTab);
+    state.groups.delete(groupId);
+
+    await backend.handleTabRemoved(agentTab);
+
+    assert.equal(backend.store.state.sessions["sess-last-removed"], undefined, "empty session must be removed");
+    console.log("test 10 ok: last external tab removal drops empty session state");
   }
 
   console.log("\nAll finalizeTabs detach tests passed.");
